@@ -295,9 +295,28 @@ async function fetchAllPhoneNumbers() {
   };
 }
 
+function getStatsRetryLimit() {
+  const n = parseInt(
+    process.env.CALLGRID_NUMBER_CLEANUP_STATS_RETRIES || "6",
+    10
+  );
+  if (!Number.isFinite(n) || n < 0) return 6;
+  return Math.min(n, 12);
+}
+
+function getBillingWindowDelayMs() {
+  const n = parseInt(
+    process.env.CALLGRID_NUMBER_CLEANUP_STATS_DELAY_MS || "2000",
+    10
+  );
+  if (!Number.isFinite(n) || n < 0) return 2000;
+  return Math.min(n, 30000);
+}
+
 /**
  * One stats request: SourceNumbers that had any calls in the lookback window.
  * Returns Set of normalized digit keys (e.g. "18449911868").
+ * Retries on HTTP 429 with exponential backoff.
  */
 async function fetchSourceNumbersWithCalls(window) {
   const apiKey = callgridLanderService.getApiKey();
@@ -334,62 +353,87 @@ async function fetchSourceNumbersWithCalls(window) {
     reportTimeZone: reportTz,
   };
 
-  const response = await axios.post(url, body, {
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    timeout: 120000,
-    validateStatus: () => true,
-  });
+  const retries = getStatsRetryLimit();
+  let lastError = null;
 
-  if (response.status === 401) {
-    return {
-      success: false,
-      error: "CallGrid 401 on reports/stats — check CALLGRID_API_KEY.",
-      activeKeys: new Set(),
-      activeCount: 0,
-    };
-  }
-  if (response.status < 200 || response.status >= 300) {
-    const snippet =
-      typeof response.data === "string"
-        ? response.data.slice(0, 300)
-        : JSON.stringify(response.data || {}).slice(0, 300);
-    return {
-      success: false,
-      error: `CallGrid reports/stats HTTP ${response.status}: ${snippet}`,
-      activeKeys: new Set(),
-      activeCount: 0,
-    };
-  }
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const response = await axios.post(url, body, {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      timeout: 120000,
+      validateStatus: () => true,
+    });
 
-  const buckets = response.data?.aggregations?.pivot_data?.buckets;
-  if (!Array.isArray(buckets)) {
-    return {
-      success: false,
-      error: "CallGrid stats missing aggregations.pivot_data.buckets.",
-      activeKeys: new Set(),
-      activeCount: 0,
-    };
-  }
+    if (response.status === 401) {
+      return {
+        success: false,
+        error: "CallGrid 401 on reports/stats — check CALLGRID_API_KEY.",
+        activeKeys: new Set(),
+        activeCount: 0,
+      };
+    }
 
-  const activeKeys = new Set();
-  for (const bucket of buckets) {
-    if (!bucketHasCalls(bucket)) continue;
-    const phone = parseSourceNumberKey(bucket.key);
-    if (!phone) continue;
-    const key = normalizePhoneKey(phone);
-    if (key) activeKeys.add(key);
+    if (response.status === 429) {
+      const waitMs = Math.min(60000, 2000 * Math.pow(2, attempt));
+      lastError = `CallGrid reports/stats HTTP 429 (attempt ${attempt + 1}/${
+        retries + 1
+      })`;
+      console.warn(
+        `${lastError} — retry in ${waitMs}ms for ${window.startDate}→${window.endDate}`
+      );
+      await sleep(waitMs);
+      continue;
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      const snippet =
+        typeof response.data === "string"
+          ? response.data.slice(0, 300)
+          : JSON.stringify(response.data || {}).slice(0, 300);
+      return {
+        success: false,
+        error: `CallGrid reports/stats HTTP ${response.status}: ${snippet}`,
+        activeKeys: new Set(),
+        activeCount: 0,
+      };
+    }
+
+    const buckets = response.data?.aggregations?.pivot_data?.buckets;
+    if (!Array.isArray(buckets)) {
+      return {
+        success: false,
+        error: "CallGrid stats missing aggregations.pivot_data.buckets.",
+        activeKeys: new Set(),
+        activeCount: 0,
+      };
+    }
+
+    const activeKeys = new Set();
+    for (const bucket of buckets) {
+      if (!bucketHasCalls(bucket)) continue;
+      const phone = parseSourceNumberKey(bucket.key);
+      if (!phone) continue;
+      const key = normalizePhoneKey(phone);
+      if (key) activeKeys.add(key);
+    }
+
+    return {
+      success: true,
+      error: null,
+      activeKeys,
+      activeCount: activeKeys.size,
+      bucketCount: buckets.length,
+    };
   }
 
   return {
-    success: true,
-    error: null,
-    activeKeys,
-    activeCount: activeKeys.size,
-    bucketCount: buckets.length,
+    success: false,
+    error: lastError || "CallGrid reports/stats rate limited.",
+    activeKeys: new Set(),
+    activeCount: 0,
   };
 }
 
@@ -511,7 +555,12 @@ async function buildCleanupPlan() {
   const candidates = [];
   const billingWindowStats = [];
 
+  let windowIndex = 0;
   for (const { window, numbers } of byWindow.values()) {
+    if (windowIndex > 0) {
+      await sleep(getBillingWindowDelayMs());
+    }
+    windowIndex += 1;
     const billingActivity = await fetchSourceNumbersWithCalls(window);
     if (!billingActivity.success) {
       return {
@@ -790,12 +839,14 @@ async function runCleanup(options = {}) {
   logIdleCandidates(plan, trigger);
 
   if (!plan.success) {
+    let slackSent = false;
     if (notifySlack) {
       await sendSlackMessage(
         `*CallGrid CTV number cleanup failed*\nTrigger: \`${trigger}\`\nError: ${plan.error}`
       );
+      slackSent = true;
     }
-    return { ...plan, slackSent: false, deleted: [], failed: [] };
+    return { ...plan, slackSent, deleted: [], failed: [] };
   }
 
   let deleted = [];

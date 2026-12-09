@@ -22,12 +22,10 @@ exports.getPlan = async (_req, res) => {
 
 /**
  * POST /api/v1/callgrid-number-cleanup/run
- * Runs dry-run cleanup and Slack-notifies when candidates exist.
- * Body/query: notifySlack=0 to skip Slack.
+ * Uses CALLGRID_NUMBER_CLEANUP_DRY_RUN (default true). Slack when notifySlack=1.
  */
 exports.runCleanup = async (req, res) => {
   try {
-    // Slack is opt-in while validating the 7-day idle filter (?notifySlack=1 to enable).
     const notifyRaw =
       (typeof req.query?.notifySlack === "string"
         ? req.query.notifySlack
@@ -40,7 +38,6 @@ exports.runCleanup = async (req, res) => {
     const result = await callgridNumberCleanupService.runCleanup({
       trigger: "manual_endpoint",
       notifySlack,
-      dryRun: true,
     });
 
     if (!result.success) {
