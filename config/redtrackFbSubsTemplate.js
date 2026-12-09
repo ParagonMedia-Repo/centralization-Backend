@@ -28,10 +28,12 @@ const FB_TRAFFIC_CHANNEL_SUBS = [
   { value: "" },
   { value: "" },
   { value: "" },
-  { value: "" },
+  // sub16 — account moved here from former sub19 (RedTrack retiring sub19)
+  { value: "{AD ACCOUNT NAME}", alias: "account" },
   { value: "{TRAFFIC CHANNEL}", alias: "channel" },
   { value: "{YOUR INITIALS}", alias: "mb" },
-  { value: "{AD ACCOUNT NAME}", alias: "account" },
+  // former sub19 — cleared
+  { value: "" },
   { value: "" },
 ];
 

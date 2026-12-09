@@ -23,10 +23,12 @@ const GG_TRAFFIC_CHANNEL_SUBS = [
   { value: "{gbraid}", alias: "gbraid" },
   { value: "" },
   { value: "" },
-  { value: "" },
+  // sub16 — account moved here from former sub19 (RedTrack retiring sub19)
+  { value: "{AD ACCOUNT NAME}", alias: "account" },
   { value: "{TRAFFICCHANNEL}", alias: "channel" },
   { value: "{YOURINITIALS}", alias: "mb" },
-  { value: "{AD ACCOUNT NAME}", alias: "account" },
+  // former sub19 — cleared
+  { value: "" },
   { value: "" },
 ];
 
