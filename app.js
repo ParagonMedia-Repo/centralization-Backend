@@ -27,6 +27,7 @@ const ringbaFakeTargetPingRouter = require("./routes/ringbaFakeTargetPingRoutes"
 const callgridLanderRouter = require("./routes/callgridLanderRoutes");
 const callgridAccountingRouter = require("./routes/callgridAccountingRoutes");
 const callgridRingTreeTargetRouter = require("./routes/callgridRingTreeTargetRoutes");
+const callgridNumberCleanupRouter = require("./routes/callgridNumberCleanupRoutes");
 const { ringbaBodyParser } = require("./middleware/ringbaBodyParser");
 
 const app = express();
@@ -93,7 +94,9 @@ const limiter = rateLimit({
       req.path.startsWith("/api/v1/callgrid-accounting") ||
       req.path.startsWith("/ringba") ||
       req.path.startsWith("/webhooks/ringba") ||
-      req.path.startsWith("/webhooks/callgrid")
+      req.path.startsWith("/webhooks/callgrid") ||
+      req.path.startsWith("/webhooks/redtrack") ||
+      req.path.startsWith("/api/webhooks/redtrack")
     );
   },
 });
@@ -225,6 +228,7 @@ app.use("/api/v1/ringba-fake-target-pings", ringbaFakeTargetPingRouter);
 app.use("/api/v1/callgrid", callgridLanderRouter);
 app.use("/api/v1/callgrid-accounting", callgridAccountingRouter);
 app.use("/api/v1/callgrid-ring-tree", callgridRingTreeTargetRouter);
+app.use("/api/v1/callgrid-number-cleanup", callgridNumberCleanupRouter);
 app.use("/api/v1", routeRouter); // ✅ example endpoint: POST /routes
 app.use("/webhooks", webhookRouter);
 // Same CallGrid pixels under /api so nginx (admin / IP) can proxy them over HTTPS

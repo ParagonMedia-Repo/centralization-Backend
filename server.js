@@ -24,6 +24,12 @@ const {
 const {
   startArchivedDomainPurgeScheduler,
 } = require("./services/archivedDomainPurgeScheduler");
+const {
+  startGoogleConversionRetryScheduler,
+} = require("./services/googleConversionRetryScheduler");
+const {
+  startCallgridNumberCleanupScheduler,
+} = require("./services/callgridNumberCleanupScheduler");
 const { runStartupDiscover } = require("./services/callgridRingTreeTargetService");
 
 const PORT = process.env.PORT || 3000;
@@ -48,6 +54,8 @@ mongoose
     startDynamicRingTreeTargetScheduler();
     startCallgridRingTreeTargetScheduler();
     startArchivedDomainPurgeScheduler();
+    startGoogleConversionRetryScheduler();
+    startCallgridNumberCleanupScheduler();
   })
   .catch((err) => console.error("❌ MongoDB connection error:", err));
 
