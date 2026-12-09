@@ -256,42 +256,64 @@ async function fetchAllPhoneNumbers() {
     };
   }
 
-  // Do not pass page= — CallGrid truncates when paginated.
-  const response = await axios.get(`${BASE_URL}/api/phoneNumber`, {
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      Accept: "application/json",
-    },
-    timeout: 120000,
-    validateStatus: () => true,
-  });
+  const retries = getStatsRetryLimit();
+  let lastError = null;
 
-  if (response.status === 401) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    // Do not pass page= — CallGrid truncates when paginated.
+    const response = await axios.get(`${BASE_URL}/api/phoneNumber`, {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      },
+      timeout: 120000,
+      validateStatus: () => true,
+    });
+
+    if (response.status === 401) {
+      return {
+        success: false,
+        error: "CallGrid 401 — check CALLGRID_API_KEY.",
+        phoneNumbers: [],
+      };
+    }
+
+    if (response.status === 429) {
+      const waitMs = Math.min(60000, 2000 * Math.pow(2, attempt));
+      lastError = `CallGrid phoneNumber HTTP 429 (attempt ${attempt + 1}/${
+        retries + 1
+      })`;
+      console.warn(`${lastError} — retry in ${waitMs}ms`);
+      await sleep(waitMs);
+      continue;
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      const snippet =
+        typeof response.data === "string"
+          ? response.data.slice(0, 300)
+          : JSON.stringify(response.data || {}).slice(0, 300);
+      return {
+        success: false,
+        error: `CallGrid phoneNumber HTTP ${response.status}: ${snippet}`,
+        phoneNumbers: [],
+      };
+    }
+
+    const data = response.data;
+    const list = Array.isArray(data)
+      ? data
+      : data?.data || data?.phoneNumbers || data?.items || [];
     return {
-      success: false,
-      error: "CallGrid 401 — check CALLGRID_API_KEY.",
-      phoneNumbers: [],
+      success: true,
+      phoneNumbers: Array.isArray(list) ? list : [],
     };
   }
-  if (response.status < 200 || response.status >= 300) {
-    const snippet =
-      typeof response.data === "string"
-        ? response.data.slice(0, 300)
-        : JSON.stringify(response.data || {}).slice(0, 300);
-    return {
-      success: false,
-      error: `CallGrid phoneNumber HTTP ${response.status}: ${snippet}`,
-      phoneNumbers: [],
-    };
-  }
 
-  const data = response.data;
-  const list = Array.isArray(data)
-    ? data
-    : data?.data || data?.phoneNumbers || data?.items || [];
   return {
-    success: true,
-    phoneNumbers: Array.isArray(list) ? list : [],
+    success: false,
+    error: lastError || "CallGrid phoneNumber rate limited.",
+    phoneNumbers: [],
   };
 }
 
