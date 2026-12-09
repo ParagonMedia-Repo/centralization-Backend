@@ -1,14 +1,13 @@
 /**
  * CallGrid CTV loose-number cleanup (dry-run by default).
  *
- * Rules:
+ * Rules (evaluated on the run day in America/New_York):
  * 1. source.name contains "TV" (case-insensitive) — e.g. "Addy - CTV", "Jake - CTV"
  * 2. pool is None (API: pool == null / missing / name "None")
- * 3. No inbound calls to this SourceNumber in the past N days (default 14, US/Eastern)
- *    via POST /api/reports/stats pivot=SourceNumber
- * 4. Billing-anchored idle: Next Billing ≈ lastBilled + 30 days; window ends
- *    (Next Billing − 1 day); require no SourceNumber calls in the N days ending
- *    on that date (same N as rule 3). Missing lastBilled → not eligible.
+ * 3. Next Billing is tomorrow only (check the day before renewal).
+ *    Next Billing ≈ lastBilled + 30 days. Missing lastBilled → not eligible.
+ * 4. For those numbers: no SourceNumber calls in the past N days (default 14, ET)
+ *    via POST /api/reports/stats pivot=SourceNumber → delete candidate; had calls → keep.
  *
  * Live DELETE when CALLGRID_NUMBER_CLEANUP_DRY_RUN=false (DELETE /api/phoneNumber/{id}).
  * Scheduler: daily 1:00 AM America/New_York (posts dry-run / plan Slack).
@@ -92,31 +91,11 @@ function addDaysToYmd(ymd, deltaDays) {
   return ymdInEastern(utc);
 }
 
-/**
- * Rule 4 window from Next Billing:
- * end = Next Billing − 1 day; start = end − (daysInclusive − 1).
- * e.g. Next Billing Dec 15 → end Dec 14 → 14d window Dec 1→Dec 14.
- */
-function getBillingAnchoredIdleWindow(
-  nextBilling,
-  daysInclusive = getLookbackDays()
-) {
-  if (!nextBilling) return null;
-  const next =
-    nextBilling instanceof Date ? nextBilling : new Date(nextBilling);
-  if (Number.isNaN(next.getTime())) return null;
-  const nextBillingDate = ymdInEastern(next);
-  if (!nextBillingDate) return null;
-  const endDate = addDaysToYmd(nextBillingDate, -1);
-  if (!endDate) return null;
-  const startDate = addDaysToYmd(endDate, -(daysInclusive - 1));
-  if (!startDate) return null;
-  return {
-    startDate,
-    endDate,
-    days: daysInclusive,
-    nextBillingDate,
-  };
+/** Today's and tomorrow's civil dates in America/New_York. */
+function getEasternTodayAndTomorrowYmd() {
+  const todayYmd = ymdInEastern(new Date());
+  const tomorrowYmd = addDaysToYmd(todayYmd, 1);
+  return { todayYmd, tomorrowYmd };
 }
 
 function formatYmdUtc(date) {
@@ -463,11 +442,9 @@ function toCandidate(p) {
   const lastBilled = p?.lastBilled || null;
   const nextBilling = computeNextBilling(lastBilled);
   const until = daysUntil(nextBilling);
-  const lookbackDays = getLookbackDays();
-  const billingIdleWindow = getBillingAnchoredIdleWindow(
-    nextBilling,
-    lookbackDays
-  );
+  const nextBillingDate = nextBilling
+    ? ymdInEastern(nextBilling) || formatYmdUtc(nextBilling)
+    : null;
   return {
     id: p.id,
     phoneNumber: getPhoneE164(p),
@@ -478,11 +455,9 @@ function toCandidate(p) {
     isPrimary: !!(p?.isPrimary || p?.primary),
     lastBilled,
     nextBilling: nextBilling ? nextBilling.toISOString() : null,
-    nextBillingDate:
-      billingIdleWindow?.nextBillingDate || formatYmdUtc(nextBilling),
+    nextBillingDate,
     daysUntilNextBilling:
       until == null ? null : Math.round(until * 10) / 10,
-    billingIdleWindow,
   };
 }
 
@@ -498,11 +473,12 @@ function groupBySource(candidates) {
 
 /**
  * Build delete plan:
- * CTV + Pool=None + idle last N days (from now) + idle in billing-anchored window.
+ * CTV + Pool=None + Next Billing = tomorrow + no calls in last N days (ET).
  */
 async function buildCleanupPlan() {
   const lookbackDays = getLookbackDays();
   const idleWindow = getEasternLookbackWindow(lookbackDays);
+  const { todayYmd, tomorrowYmd } = getEasternTodayAndTomorrowYmd();
   const inventory = await fetchAllPhoneNumbers();
   if (!inventory.success) {
     return {
@@ -511,10 +487,13 @@ async function buildCleanupPlan() {
       inventoryCount: 0,
       ctvCount: 0,
       poolNoneCount: 0,
+      renewingTomorrowCount: 0,
       candidates: [],
       bySource: {},
       dryRun: isDryRun(),
       idleWindow,
+      todayYmd,
+      tomorrowYmd,
     };
   }
 
@@ -526,6 +505,37 @@ async function buildCleanupPlan() {
     .map(toCandidate)
     .filter((c) => c.id && c.phoneNumber);
 
+  const missingBilling = poolNone.filter((c) => !c.nextBillingDate);
+  const renewingTomorrow = poolNone.filter(
+    (c) => c.nextBillingDate && c.nextBillingDate === tomorrowYmd
+  );
+
+  // No renewals tomorrow → nothing to check (skip stats to avoid rate limits).
+  if (renewingTomorrow.length === 0) {
+    return {
+      success: true,
+      error: null,
+      inventoryCount: all.length,
+      ctvCount: ctv.length,
+      poolNoneCount: poolNone.length,
+      missingBillingCount: missingBilling.length,
+      renewingTomorrowCount: 0,
+      withCallsCount: 0,
+      idleCount: 0,
+      activeSourceNumberCount: 0,
+      billingCycleDays: BILLING_CYCLE_DAYS,
+      lookbackDays,
+      candidateCount: 0,
+      candidates: [],
+      bySource: {},
+      sourceMatch: needle,
+      idleWindow,
+      todayYmd,
+      tomorrowYmd,
+      dryRun: isDryRun(),
+    };
+  }
+
   const activity = await fetchSourceNumbersWithCalls(idleWindow);
   if (!activity.success) {
     return {
@@ -534,91 +544,29 @@ async function buildCleanupPlan() {
       inventoryCount: all.length,
       ctvCount: ctv.length,
       poolNoneCount: poolNone.length,
+      renewingTomorrowCount: renewingTomorrow.length,
       candidates: [],
       bySource: {},
       dryRun: isDryRun(),
       idleWindow,
+      todayYmd,
+      tomorrowYmd,
     };
   }
 
   const withCalls = [];
-  const rollingIdle = [];
-  for (const c of poolNone) {
+  const candidates = [];
+  for (const c of renewingTomorrow) {
     const key = normalizePhoneKey(c.phoneNumber);
     if (key && activity.activeKeys.has(key)) {
       withCalls.push(c);
     } else {
-      rollingIdle.push(c);
-    }
-  }
-
-  const idleMissingBilling = [];
-  const idleWithBillingWindow = [];
-  for (const c of rollingIdle) {
-    if (!c.billingIdleWindow) {
-      idleMissingBilling.push(c);
-    } else {
-      idleWithBillingWindow.push(c);
-    }
-  }
-
-  // Group by billing-anchored window so we can batch stats requests.
-  const byWindow = new Map();
-  for (const c of idleWithBillingWindow) {
-    const w = c.billingIdleWindow;
-    const key = `${w.startDate}|${w.endDate}`;
-    if (!byWindow.has(key)) {
-      byWindow.set(key, { window: w, numbers: [] });
-    }
-    byWindow.get(key).numbers.push(c);
-  }
-
-  const billingHadCalls = [];
-  const candidates = [];
-  const billingWindowStats = [];
-
-  let windowIndex = 0;
-  for (const { window, numbers } of byWindow.values()) {
-    if (windowIndex > 0) {
-      await sleep(getBillingWindowDelayMs());
-    }
-    windowIndex += 1;
-    const billingActivity = await fetchSourceNumbersWithCalls(window);
-    if (!billingActivity.success) {
-      return {
-        success: false,
-        error: `Billing-window stats ${window.startDate}→${window.endDate}: ${billingActivity.error}`,
-        inventoryCount: all.length,
-        ctvCount: ctv.length,
-        poolNoneCount: poolNone.length,
-        withCallsCount: withCalls.length,
-        idleCount: rollingIdle.length,
-        candidates: [],
-        bySource: {},
-        dryRun: isDryRun(),
-        idleWindow,
-      };
-    }
-    billingWindowStats.push({
-      startDate: window.startDate,
-      endDate: window.endDate,
-      nextBillingDate: window.nextBillingDate,
-      numberCount: numbers.length,
-      activeCount: billingActivity.activeCount,
-    });
-    for (const c of numbers) {
-      const key = normalizePhoneKey(c.phoneNumber);
-      if (key && billingActivity.activeKeys.has(key)) {
-        billingHadCalls.push(c);
-      } else {
-        candidates.push(c);
-      }
+      candidates.push(c);
     }
   }
 
   candidates.sort(
     (a, b) =>
-      (a.daysUntilNextBilling ?? 999) - (b.daysUntilNextBilling ?? 999) ||
       String(a.sourceName).localeCompare(String(b.sourceName)) ||
       String(a.phoneNumber).localeCompare(String(b.phoneNumber))
   );
@@ -629,12 +577,10 @@ async function buildCleanupPlan() {
     inventoryCount: all.length,
     ctvCount: ctv.length,
     poolNoneCount: poolNone.length,
+    missingBillingCount: missingBilling.length,
+    renewingTomorrowCount: renewingTomorrow.length,
     withCallsCount: withCalls.length,
-    idleCount: rollingIdle.length,
-    idleMissingBillingCount: idleMissingBilling.length,
-    billingHadCallsCount: billingHadCalls.length,
-    billingWindowGroupCount: byWindow.size,
-    billingWindowStats,
+    idleCount: candidates.length,
     activeSourceNumberCount: activity.activeCount,
     billingCycleDays: BILLING_CYCLE_DAYS,
     lookbackDays,
@@ -643,6 +589,8 @@ async function buildCleanupPlan() {
     bySource: groupBySource(candidates),
     sourceMatch: needle,
     idleWindow,
+    todayYmd,
+    tomorrowYmd,
     dryRun: isDryRun(),
   };
 }
@@ -656,15 +604,17 @@ function formatSlackMessage(plan, { trigger } = {}) {
   );
   if (trigger) lines.push(`Trigger: \`${trigger}\``);
   lines.push(
-    `Match: source contains \`${plan.sourceMatch}\` · Pool = None · No calls (rolling) ${plan.idleWindow?.startDate}→${plan.idleWindow?.endDate} ET · Billing-anchored idle: (Next Billing − 1d), prior ${plan.lookbackDays || 14}d`
+    `Match: source contains \`${plan.sourceMatch}\` · Pool = None · Next Billing = tomorrow (\`${plan.tomorrowYmd || "?"}\`) · No calls ${plan.idleWindow?.startDate}→${plan.idleWindow?.endDate} ET → delete`
   );
   lines.push(
-    `Inventory: ${plan.inventoryCount} · CTV: ${plan.ctvCount} · Pool=None: ${plan.poolNoneCount} · Rolling had calls: ${plan.withCallsCount} · Rolling idle: ${plan.idleCount} · Billing-window had calls: ${plan.billingHadCallsCount || 0} · Missing billing: ${plan.idleMissingBillingCount || 0} · Delete candidates: *${plan.candidateCount}*`
+    `Today ET: \`${plan.todayYmd || "?"}\` · Inventory: ${plan.inventoryCount} · CTV: ${plan.ctvCount} · Pool=None: ${plan.poolNoneCount} · Renewing tomorrow: ${plan.renewingTomorrowCount || 0} · Had calls (kept): ${plan.withCallsCount || 0} · Delete candidates: *${plan.candidateCount}*`
   );
 
   if (!plan.candidateCount) {
     lines.push(
-      "_No CTV Pool=None numbers matching rolling + billing-anchored idle. Nothing to delete._"
+      plan.renewingTomorrowCount
+        ? "_All renewing-tomorrow CTV Pool=None numbers had calls in the lookback window. Nothing to delete._"
+        : "_No CTV Pool=None numbers renew tomorrow. Nothing to check._"
     );
     return lines.join("\n");
   }
@@ -788,15 +738,15 @@ function logIdleCandidates(plan, trigger) {
     dryRun: plan.dryRun,
     success: plan.success,
     error: plan.error || null,
+    todayYmd: plan.todayYmd,
+    tomorrowYmd: plan.tomorrowYmd,
     idleWindow: plan.idleWindow,
     inventoryCount: plan.inventoryCount,
     ctvCount: plan.ctvCount,
     poolNoneCount: plan.poolNoneCount,
+    renewingTomorrowCount: plan.renewingTomorrowCount,
     withCallsCount: plan.withCallsCount,
     idleCount: plan.idleCount,
-    idleMissingBillingCount: plan.idleMissingBillingCount,
-    billingHadCallsCount: plan.billingHadCallsCount,
-    billingWindowGroupCount: plan.billingWindowGroupCount,
     candidateCount: plan.candidateCount,
     bySource: Object.fromEntries(
       Object.entries(plan.bySource || {}).map(([k, v]) => [k, v.length])
@@ -806,18 +756,19 @@ function logIdleCandidates(plan, trigger) {
   if (!plan.success) return;
   if (!plan.candidateCount) {
     console.log(
-      "CallGrid number cleanup: no CTV+Pool=None+rolling-idle+billing-anchored-idle numbers"
+      plan.renewingTomorrowCount
+        ? "CallGrid number cleanup: renewing-tomorrow numbers all had calls — nothing to delete"
+        : "CallGrid number cleanup: no CTV+Pool=None numbers renew tomorrow"
     );
     return;
   }
 
   console.log(
-    `CallGrid number cleanup candidates (${plan.candidateCount}) — rolling idle ${plan.idleWindow.startDate}→${plan.idleWindow.endDate} ET · billing-anchored idle (Next Billing − 1d):`
+    `CallGrid number cleanup candidates (${plan.candidateCount}) — Next Billing ${plan.tomorrowYmd} · idle ${plan.idleWindow.startDate}→${plan.idleWindow.endDate} ET:`
   );
   for (const c of plan.candidates) {
-    const bw = c.billingIdleWindow;
     console.log(
-      `  ${c.phoneNumber}  source=${c.sourceName}  pool=${c.pool}  nextBilling=${c.nextBillingDate} (${c.daysUntilNextBilling}d)  billingIdle=${bw?.startDate}→${bw?.endDate}  campaign=${c.campaign || "-"}  id=${c.id}`
+      `  ${c.phoneNumber}  source=${c.sourceName}  pool=${c.pool}  nextBilling=${c.nextBillingDate} (${c.daysUntilNextBilling}d)  campaign=${c.campaign || "-"}  id=${c.id}`
     );
   }
 }
@@ -912,7 +863,7 @@ async function runCleanup(options = {}) {
     deleted,
     failed,
     message: dryRun
-      ? "Dry-run complete (CTV + Pool=None + rolling idle + billing-anchored idle). No numbers deleted."
+      ? "Dry-run complete (CTV + Pool=None + renew tomorrow + idle 14d). No numbers deleted."
       : `Live delete complete. Deleted ${deleted.length}, failed ${failed.length}.`,
   };
 }
@@ -926,7 +877,7 @@ module.exports = {
   formatSlackMessage,
   formatDeletedNumbersSlackMessage,
   getEasternLookbackWindow,
-  getBillingAnchoredIdleWindow,
+  getEasternTodayAndTomorrowYmd,
   fetchSourceNumbersWithCalls,
   deletePhoneNumber,
 };
