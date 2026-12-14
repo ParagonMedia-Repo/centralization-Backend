@@ -13,7 +13,8 @@
  * Scheduler: daily 1:00 AM America/New_York (posts dry-run / plan Slack).
  *
  * Live deletes notify #redtrack-alert via sendRedtrackHealthSlackMessage.
- * Verbose plan Slack when notifySlack: true (scheduler enables this).
+ * Plan Slack when notifySlack: true AND there is ≥1 delete candidate
+ * (empty runs stay quiet — no Slack).
  */
 const axios = require("axios");
 const callgridLanderService = require("./callgridLanderService");
@@ -604,20 +605,17 @@ function formatSlackMessage(plan, { trigger } = {}) {
   );
   if (trigger) lines.push(`Trigger: \`${trigger}\``);
   lines.push(
-    `Match: source contains \`${plan.sourceMatch}\` · Pool = None · Next Billing = tomorrow (\`${plan.tomorrowYmd || "?"}\`) · No calls ${plan.idleWindow?.startDate}→${plan.idleWindow?.endDate} ET → delete`
+    `Run date (ET): \`${plan.todayYmd || "?"}\` — this is the *day before* billing`
   );
   lines.push(
-    `Today ET: \`${plan.todayYmd || "?"}\` · Inventory: ${plan.inventoryCount} · CTV: ${plan.ctvCount} · Pool=None: ${plan.poolNoneCount} · Renewing tomorrow: ${plan.renewingTomorrowCount || 0} · Had calls (kept): ${plan.withCallsCount || 0} · Delete candidates: *${plan.candidateCount}*`
+    `Billing date matched (ET): \`${plan.tomorrowYmd || "?"}\` — Next Billing = that date (not today)`
   );
-
-  if (!plan.candidateCount) {
-    lines.push(
-      plan.renewingTomorrowCount
-        ? "_All renewing-tomorrow CTV Pool=None numbers had calls in the lookback window. Nothing to delete._"
-        : "_No CTV Pool=None numbers renew tomorrow. Nothing to check._"
-    );
-    return lines.join("\n");
-  }
+  lines.push(
+    `Rules: source contains \`${plan.sourceMatch}\` · Pool = None · Next Billing = run-date+1 · No calls ${plan.idleWindow?.startDate}→${plan.idleWindow?.endDate} ET`
+  );
+  lines.push(
+    `Inventory: ${plan.inventoryCount} · CTV: ${plan.ctvCount} · Pool=None: ${plan.poolNoneCount} · Renewing on billing date: ${plan.renewingTomorrowCount || 0} · Had calls (kept): ${plan.withCallsCount || 0} · Delete candidates: *${plan.candidateCount}*`
+  );
 
   const sourceNames = Object.keys(plan.bySource || {}).sort();
   for (const src of sourceNames) {
@@ -625,7 +623,7 @@ function formatSlackMessage(plan, { trigger } = {}) {
     lines.push("");
     lines.push(`*${src}* (${nums.length})`);
     const shown = nums.slice(0, 40);
-    for (const n of shown) lines.push(`• ${n}`);
+    for (const n of shown) lines.push(`• \`${n}\` (Next Billing \`${plan.tomorrowYmd || "?"}\`)`);
     if (nums.length > shown.length) {
       lines.push(`• …and ${nums.length - shown.length} more`);
     }
@@ -634,7 +632,7 @@ function formatSlackMessage(plan, { trigger } = {}) {
   if (plan.dryRun) {
     lines.push("");
     lines.push(
-      "_Dry-run only. Set `CALLGRID_NUMBER_CLEANUP_DRY_RUN=false` to enable deletes._"
+      "_Dry-run only — nothing was deleted. Set `CALLGRID_NUMBER_CLEANUP_DRY_RUN=false` to enable deletes._"
     );
   }
 
@@ -845,7 +843,8 @@ async function runCleanup(options = {}) {
     }
   }
 
-  if (notifySlack) {
+  // Plan Slack only when there is at least one delete candidate (skip empty runs).
+  if (notifySlack && plan.candidateCount > 0) {
     let msg = formatSlackMessage(plan, { trigger });
     if (!dryRun) {
       msg += `\n\nDeleted: *${deleted.length}* · Failed: *${failed.length}*`;
@@ -855,6 +854,10 @@ async function runCleanup(options = {}) {
     }
     await sendSlackMessage(msg);
     slackSent = true;
+  } else if (notifySlack && plan.candidateCount === 0) {
+    console.log(
+      "CallGrid number cleanup: skipping Slack — no delete candidates"
+    );
   }
 
   return {
