@@ -80,6 +80,12 @@ const DEFAULT_PROFILES = {
     tierGroupNames: ["Medicare - T1", "Medicare - T2", "Medicare - T3"],
     /** false = live CallGrid PATCH moves. */
     dryRun: envTrim("CALLGRID_RING_TREE_MEDICARE_DRY_RUN", "false").toLowerCase() !== "false",
+    /**
+     * Same as FE: never jump more than one tier per batch.
+     * Set CALLGRID_RING_TREE_MEDICARE_ONE_STEP_MOVES=false to allow multi-tier jumps.
+     */
+    oneStepTierMoves:
+      envTrim("CALLGRID_RING_TREE_MEDICARE_ONE_STEP_MOVES", "true").toLowerCase() !== "false",
     rpcRules: MEDICARE_RPC_RULES,
     hysteresis: MEDICARE_HYSTERESIS,
   },
