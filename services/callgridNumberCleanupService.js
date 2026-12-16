@@ -1,5 +1,5 @@
 /**
- * CallGrid CTV loose-number cleanup (dry-run by default).
+ * CallGrid CTV loose-number cleanup (live deletes by default).
  *
  * Rules (evaluated on the run day in America/New_York):
  * 1. source.name contains "TV" (case-insensitive) — e.g. "Addy - CTV", "Jake - CTV"
@@ -9,8 +9,9 @@
  * 4. For those numbers: no SourceNumber calls in the past N days (default 14, ET)
  *    via POST /api/reports/stats pivot=SourceNumber → delete candidate; had calls → keep.
  *
- * Live DELETE when CALLGRID_NUMBER_CLEANUP_DRY_RUN=false (DELETE /api/phoneNumber/{id}).
- * Scheduler: daily 1:00 AM America/New_York (posts dry-run / plan Slack).
+ * Live DELETE via DELETE /api/phoneNumber/{id}.
+ * Set CALLGRID_NUMBER_CLEANUP_DRY_RUN=true to preview only (no deletes).
+ * Scheduler: daily 1:00 AM America/New_York (Slack only when candidates exist).
  *
  * Live deletes notify #redtrack-alert via sendRedtrackHealthSlackMessage.
  * Plan Slack when notifySlack: true AND there is ≥1 delete candidate
@@ -106,7 +107,8 @@ function formatYmdUtc(date) {
 
 function isDryRun(override) {
   if (typeof override === "boolean") return override;
-  return envFlag("CALLGRID_NUMBER_CLEANUP_DRY_RUN", true);
+  // Live by default; set CALLGRID_NUMBER_CLEANUP_DRY_RUN=true to preview only.
+  return envFlag("CALLGRID_NUMBER_CLEANUP_DRY_RUN", false);
 }
 
 function digits(n) {

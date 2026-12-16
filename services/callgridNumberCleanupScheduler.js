@@ -79,11 +79,11 @@ function startCallgridNumberCleanupScheduler() {
     await runScheduledCleanup();
   }, 60000);
 
-  const dry =
-    process.env.CALLGRID_NUMBER_CLEANUP_DRY_RUN == null ||
-    ["1", "true", "yes", "on"].includes(
-      String(process.env.CALLGRID_NUMBER_CLEANUP_DRY_RUN).trim().toLowerCase()
-    );
+  const dry = ["1", "true", "yes", "on"].includes(
+    String(process.env.CALLGRID_NUMBER_CLEANUP_DRY_RUN || "")
+      .trim()
+      .toLowerCase()
+  );
   console.log(
     `CallGrid number cleanup scheduler started (daily 1:00 AM America/New_York, dryRun=${dry})`
   );

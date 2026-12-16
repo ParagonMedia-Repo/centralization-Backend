@@ -22,7 +22,7 @@ exports.getPlan = async (_req, res) => {
 
 /**
  * POST /api/v1/callgrid-number-cleanup/run
- * Uses CALLGRID_NUMBER_CLEANUP_DRY_RUN (default true). Slack when notifySlack=1.
+ * Uses CALLGRID_NUMBER_CLEANUP_DRY_RUN (default false = live). Slack when notifySlack=1.
  */
 exports.runCleanup = async (req, res) => {
   try {

@@ -1,5 +1,5 @@
 /**
- * CallGrid CTV number cleanup (dry-run).
+ * CallGrid CTV number cleanup (live deletes; dry-run via env).
  * Base: /api/v1/callgrid-number-cleanup
  */
 const express = require("express");
