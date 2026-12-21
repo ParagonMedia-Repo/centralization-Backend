@@ -2,14 +2,12 @@
  * CallGrid busy-bid detector.
  * Pixel: GET|POST /webhooks/callgrid/busy-bid  (also /api/webhooks/...)
  *
- * Goal: find destinations that won the bid (Destination Selected) but did not
- * pick up (Connect Status: busy / no-answer / failed), usually followed by failover.
+ * Goal: destinations that won the bid (Destination Selected) but did not pick up
+ * (Connect Status: busy / no-answer / failed), usually before failover.
  *
- * CallGrid final tags only show the eventual connected buyer — so we fetch
- * GET /api/call/:id and parse log.items (the UI Timeline).
- *
- * Attach in CallGrid on Call Completed (or Call Ended) so the timeline is populated.
- * Pass CallId (and optionally CallerId) as query/body tags.
+ * Attach on Call Connect — may fire multiple times as failover hops.
+ * Each new failed-routing destination gets its own Slack:
+ *   "{Destination Name} failed routing {Caller ID}"
  *
  * Always returns 200 so CallGrid does not retry the pixel.
  */
@@ -53,8 +51,7 @@ const PICKED_UP_STATUSES = new Set([
   "answered",
 ]);
 
-const recentHandled = new Map(); // callId -> ts
-const RECENT_TTL_MS = 6 * 60 * 60 * 1000;
+const RECENT_TTL_MS = 24 * 60 * 60 * 1000;
 
 function envTrim(name, fallback = "") {
   const raw = process.env[name];
@@ -77,8 +74,9 @@ function shouldSlack() {
 }
 
 function enrichDelayMs() {
-  const n = parseInt(envTrim("CALLGRID_BUSY_BID_ENRICH_DELAY_MS", "1500"), 10);
-  if (!Number.isFinite(n) || n < 0) return 1500;
+  // Short delay so Connect Status: busy is written before we fetch the log.
+  const n = parseInt(envTrim("CALLGRID_BUSY_BID_ENRICH_DELAY_MS", "2000"), 10);
+  if (!Number.isFinite(n) || n < 0) return 2000;
   return Math.min(n, 15000);
 }
 
@@ -118,7 +116,6 @@ function mergePayload(query = {}, body = {}) {
     query && typeof query === "object" && !Array.isArray(query) ? query : {};
   const b =
     body && typeof body === "object" && !Array.isArray(body) ? body : {};
-  // Prefer body over query (CallGrid POST body usually has tags)
   return { ...q, ...b };
 }
 
@@ -153,11 +150,14 @@ async function loadState() {
   try {
     const raw = await fs.promises.readFile(STATE_FILE, "utf8");
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object") return parsed;
+    if (parsed && typeof parsed === "object") {
+      if (!parsed.alertedAttempts) parsed.alertedAttempts = {};
+      return parsed;
+    }
   } catch {
     /* missing */
   }
-  return { version: 1, seenCallIds: {} };
+  return { version: 2, alertedAttempts: {} };
 }
 
 async function saveState(state) {
@@ -167,31 +167,24 @@ async function saveState(state) {
   await fs.promises.rename(tmp, STATE_FILE);
 }
 
-function pruneSeen(state) {
+function pruneAlerted(state) {
   const cutoff = Date.now() - RECENT_TTL_MS;
   const next = {};
-  for (const [id, ts] of Object.entries(state.seenCallIds || {})) {
+  for (const [key, ts] of Object.entries(state.alertedAttempts || {})) {
     const t = Date.parse(ts);
-    if (Number.isFinite(t) && t >= cutoff) next[id] = ts;
+    if (Number.isFinite(t) && t >= cutoff) next[key] = ts;
   }
-  state.seenCallIds = next;
+  state.alertedAttempts = next;
   return state;
 }
 
-function alreadyHandled(callId) {
-  const ts = recentHandled.get(callId);
-  if (ts && Date.now() - ts < RECENT_TTL_MS) return true;
-  return false;
-}
-
-function markHandled(callId) {
-  recentHandled.set(callId, Date.now());
-  if (recentHandled.size > 5000) {
-    const cutoff = Date.now() - RECENT_TTL_MS;
-    for (const [k, v] of recentHandled) {
-      if (v < cutoff) recentHandled.delete(k);
-    }
-  }
+function attemptKey(callId, attempt) {
+  return [
+    callId,
+    attempt.destinationId || attempt.destinationName || "?",
+    attempt.connectAt || attempt.selectedAt || "?",
+    attempt.connectStatus || "?",
+  ].join("|");
 }
 
 /**
@@ -200,7 +193,7 @@ function markHandled(callId) {
 function parseBusyBidAttempts(logItems) {
   const items = Array.isArray(logItems) ? logItems : [];
   let current = null;
-  const webhookDestIds = new Map(); // name -> latest destinationId
+  const webhookDestIds = new Map();
   const attempts = [];
 
   for (const item of items) {
@@ -250,7 +243,6 @@ function parseBusyBidAttempts(logItems) {
     }
 
     if (/^Failover Routing initiated/i.test(msg) && current && !current.pickedUp) {
-      // If busy wasn't logged for some reason, still record selected+failover.
       if (
         !attempts.length ||
         attempts[attempts.length - 1].destinationName !== current.destinationName
@@ -261,6 +253,8 @@ function parseBusyBidAttempts(logItems) {
           selectedAt: current.selectedAt,
           connectStatus: current.lastNoPickup || "failover",
           connectAt: item.timestamp || null,
+          failover: true,
+          failoverAt: item.timestamp || null,
         });
       } else {
         attempts[attempts.length - 1].failover = true;
@@ -297,9 +291,7 @@ async function fetchCallDetail(callId) {
     throw err;
   }
   if (response.status < 200 || response.status >= 300) {
-    const err = new Error(
-      `CallGrid GET /api/call HTTP ${response.status}`
-    );
+    const err = new Error(`CallGrid GET /api/call HTTP ${response.status}`);
     err.code = "call_api_error";
     err.status = response.status;
     throw err;
@@ -307,59 +299,31 @@ async function fetchCallDetail(callId) {
   return response.data;
 }
 
-function formatSlackMessage({
-  attempts,
-  callerId,
-  callId,
-  finalDestination,
-  campaignName,
-  sourceName,
-  failoverAttempts,
-}) {
-  const lines = [];
-  lines.push("*CallGrid busy-bid* — won auction, did not pick up");
-  lines.push(`Call: \`${callId}\` · CID: \`${callerId || "?"}\``);
-  if (campaignName) lines.push(`Campaign: ${campaignName}`);
-  if (sourceName) lines.push(`Source: ${sourceName}`);
-  if (failoverAttempts != null) {
-    lines.push(`CallFailoverAttempts (final tag): ${failoverAttempts}`);
-  }
-  lines.push("");
-  for (const a of attempts) {
-    lines.push(
-      `• *${a.destinationName}* → \`${a.connectStatus}\`${a.failover ? " → failover" : ""}`
-    );
-  }
-  if (finalDestination) {
-    lines.push("");
-    lines.push(`Final connected / tagged destination: *${finalDestination}*`);
-  }
-  return lines.join("\n");
+/** Exact Slack copy requested by ops. */
+function formatFailedRoutingSlack(destinationName, callerId) {
+  return `${destinationName} failed routing ${callerId || "unknown"}`;
 }
 
 function extractFromPayload(payload) {
   const tags =
     payload.tags && typeof payload.tags === "object" ? payload.tags : {};
   return {
-    callId: pick(
-      payload,
-      "callId",
-      "CallId",
-      "call_id",
-      "id",
-      "call.id"
-    ) || pick(tags, "CallId", "callId"),
-    callerId: pick(
-      payload,
-      "callerId",
-      "CallerId",
-      "callerid",
-      "InboundNumber",
-      "inboundNumber",
-      "from",
-      "callerPhone"
-    ) || pick(tags, "CallerId", "InboundNumber"),
-    campaignId: pick(payload, "campaignId", "CampaignId") || pick(tags, "CampaignId"),
+    callId:
+      pick(payload, "callId", "CallId", "call_id", "id", "call.id") ||
+      pick(tags, "CallId", "callId"),
+    callerId:
+      pick(
+        payload,
+        "callerId",
+        "CallerId",
+        "callerid",
+        "InboundNumber",
+        "inboundNumber",
+        "from",
+        "callerPhone"
+      ) || pick(tags, "CallerId", "InboundNumber"),
+    campaignId:
+      pick(payload, "campaignId", "CampaignId") || pick(tags, "CampaignId"),
     campaignName:
       pick(payload, "campaignName", "CampaignName") ||
       pick(tags, "CampaignName"),
@@ -371,7 +335,7 @@ function extractFromPayload(payload) {
 }
 
 /**
- * Main pixel handler.
+ * Main pixel handler — safe to fire on every Call Connect / failover hop.
  */
 async function handleBusyBid(query, body) {
   if (!isEnabled()) {
@@ -379,8 +343,8 @@ async function handleBusyBid(query, body) {
   }
 
   const payload = mergePayload(query, body);
-  let extracted = extractFromPayload(payload);
-  let callId = extracted.callId ? String(extracted.callId).trim() : null;
+  const extracted = extractFromPayload(payload);
+  const callId = extracted.callId ? String(extracted.callId).trim() : null;
 
   if (!callId || isPlaceholder(callId)) {
     await appendEvent({
@@ -392,18 +356,8 @@ async function handleBusyBid(query, body) {
       ok: true,
       status: "ignored",
       reason: "missing_call_id",
-      hint: "Pass CallId from CallGrid (e.g. callId=[[tag:CallId]] or {{CallId}}).",
+      hint: "Pass CallId from CallGrid (e.g. callId=[[tag:CallId]]).",
     };
-  }
-
-  if (alreadyHandled(callId)) {
-    return { ok: true, status: "duplicate", callId, busyBidCount: 0 };
-  }
-
-  const state = pruneSeen(await loadState());
-  if (state.seenCallIds[callId]) {
-    markHandled(callId);
-    return { ok: true, status: "duplicate", callId, busyBidCount: 0 };
   }
 
   const delay = enrichDelayMs();
@@ -437,77 +391,65 @@ async function handleBusyBid(query, body) {
     null;
   const finalDestination =
     pick(tags, "DestinationName") || extracted.destinationName || null;
-  const campaignName =
-    pick(tags, "CampaignName") || extracted.campaignName || null;
-  const sourceName = pick(tags, "SourceName") || null;
-  const failoverAttempts = pick(tags, "CallFailoverAttempts");
 
-  state.seenCallIds[callId] = new Date().toISOString();
-  await saveState(state);
-  markHandled(callId);
+  const state = pruneAlerted(await loadState());
+  const newAttempts = [];
+  for (const attempt of attempts) {
+    const key = attemptKey(callId, attempt);
+    if (state.alertedAttempts[key]) continue;
+    newAttempts.push({ ...attempt, key });
+  }
 
-  if (!attempts.length) {
-    await appendEvent({
-      type: "no_busy_bid",
-      callId,
-      callerId,
-      finalDestination,
-      campaignName,
-      logItemCount: logItems.length,
-      failoverAttempts: failoverAttempts ?? null,
-    });
+  if (!newAttempts.length) {
     return {
       ok: true,
-      status: "no_busy_bid",
+      status: attempts.length ? "no_new_busy_bid" : "no_busy_bid",
       callId,
       callerId,
-      finalDestination,
       busyBidCount: 0,
+      knownAttemptCount: attempts.length,
       logItemCount: logItems.length,
     };
   }
 
-  const eventPayload = {
-    type: "busy_bid",
-    callId,
-    callerId,
-    campaignName,
-    sourceName,
-    finalDestination,
-    failoverAttempts: failoverAttempts ?? null,
-    attempts,
-    logItemCount: logItems.length,
-  };
-  await appendEvent(eventPayload);
-
-  let slackSent = false;
-  if (shouldSlack()) {
-    const msg = formatSlackMessage({
-      attempts,
-      callerId,
+  let slackSent = 0;
+  for (const attempt of newAttempts) {
+    state.alertedAttempts[attempt.key] = new Date().toISOString();
+    const slackText = formatFailedRoutingSlack(
+      attempt.destinationName,
+      callerId
+    );
+    await appendEvent({
+      type: "busy_bid",
       callId,
+      callerId,
+      destinationName: attempt.destinationName,
+      destinationId: attempt.destinationId,
+      connectStatus: attempt.connectStatus,
+      selectedAt: attempt.selectedAt,
+      connectAt: attempt.connectAt,
+      failover: !!attempt.failover,
       finalDestination,
-      campaignName,
-      sourceName,
-      failoverAttempts: failoverAttempts ?? null,
+      slackText,
     });
-    await sendSlackMessage(msg);
-    slackSent = true;
+    if (shouldSlack()) {
+      await sendSlackMessage(slackText);
+      slackSent += 1;
+    }
+    console.log(`[callgrid-busy-bid] ${slackText} (call ${callId})`);
   }
 
-  console.log(
-    `[callgrid-busy-bid] ${callId} busyBids=${attempts.length} final=${finalDestination || "-"}`
-  );
+  await saveState(state);
 
   return {
     ok: true,
     status: "busy_bid",
     callId,
     callerId,
-    finalDestination,
-    busyBidCount: attempts.length,
-    attempts,
+    busyBidCount: newAttempts.length,
+    attempts: newAttempts.map(({ key, ...rest }) => rest),
     slackSent,
+    knownAttemptCount: attempts.length,
   };
 }
 
@@ -523,8 +465,9 @@ function getHealthPayload() {
       "/webhooks/callgrid/busy-bid",
       "/api/webhooks/callgrid/busy-bid",
     ],
+    slackFormat: "{Destination Name} failed routing {Caller ID}",
     attachHint:
-      "CallGrid webhook on Call Completed — include CallId tag. GET or POST.",
+      "CallGrid webhook on Call Connect — include CallId. Fires once per failed-routing destination (multi-failover OK).",
   };
 }
 
@@ -533,5 +476,7 @@ module.exports = {
   parseBusyBidAttempts,
   getHealthPayload,
   fetchCallDetail,
+  formatFailedRoutingSlack,
+  attemptKey,
   NO_PICKUP_STATUSES,
 };
